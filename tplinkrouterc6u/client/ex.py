@@ -100,6 +100,11 @@ class TPLinkEXClient(TPLinkMRClientBase):
         self._ui_page_access_quirk = False
         # EasyMesh association tables (VX231v); latch off when the OIDs are missing (e.g. EX920)
         self._easymesh_assoc_support = True
+        # Per-client metrics (signal, packets, rates, ...) come from extra objects that are
+        # queried without an attribute filter; each source latches off after the first failure.
+        self._client_wifi_stats_support = True
+        self._client_wifi_rates_support = True
+        self._client_eth_stats_support = True
 
     def supports(self) -> bool:
         try:
@@ -448,6 +453,8 @@ class TPLinkEXClient(TPLinkMRClientBase):
         if len(values) > 5 and values[5]:
             status.cpu_usage = int(values[5]['CPUUsage']) / 100
 
+        self._fill_client_metrics(devices)
+
         status.devices = list(devices.values())
         status.clients_total = (
             status.wired_total
@@ -457,6 +464,100 @@ class TPLinkEXClient(TPLinkMRClientBase):
         )
 
         return status
+
+    @staticmethod
+    def _metric_int(value) -> int | None:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _seconds_since(iso_text) -> float | None:
+        try:
+            then = datetime.fromisoformat(iso_text)
+            return max(0.0, (datetime.now(then.tzinfo) - then).total_seconds())
+        except (TypeError, ValueError):
+            return None
+
+    def _get_unfiltered_list(self, oid: str) -> list:
+        _, values = self.req_act([self.ActItem(self.ActItem.GL, oid)])
+        return self._to_list(values[0] if values else None)
+
+    def _fill_client_metrics(self, devices: dict) -> None:
+        """Add signal, packets, rates, speeds and traffic to the client devices.
+
+        Data comes from objects the router's own web UI uses; they are matched by MAC address.
+        Every source is optional: on error or an empty answer it is switched off, so firmwares
+        without these objects are not queried again.
+        """
+        if not devices:
+            return
+        by_mac = {}
+        for device in devices.values():
+            by_mac[str(device.macaddr).upper().replace(':', '-')] = device
+
+        def find(item, key='MACAddress'):
+            return by_mac.get(str(item.get(key, '')).upper().replace(':', '-'))
+
+        # Wi-Fi clients: signal (dBm) and packet counters (Wireless > Statistics page)
+        if self._client_wifi_stats_support:
+            try:
+                items = self._get_unfiltered_list('DEV2_ADT_WIFI_CLIENT')
+                if not items:
+                    self._client_wifi_stats_support = False
+                for item in items:
+                    device = find(item)
+                    if device is None:
+                        continue
+                    device.signal = self._metric_int(item.get('signalStrength'))
+                    device.packets_sent = self._metric_int(item.get('packetsSent'))
+                    device.packets_received = self._metric_int(item.get('packetsReceived'))
+            except Exception as e:
+                self._client_wifi_stats_support = False
+                if self._logger:
+                    self._logger.debug('TplinkRouter - EX - DEV2_ADT_WIFI_CLIENT not available: %s', e)
+
+        # Wi-Fi clients: link rates in kbit/s (not the connection time, it is not stable)
+        if self._client_wifi_rates_support:
+            try:
+                items = self._get_unfiltered_list('DEV2_WIFI_APDEV_ASSOCDEV')
+                if not items:
+                    self._client_wifi_rates_support = False
+                for item in items:
+                    device = find(item)
+                    if device is None:
+                        continue
+                    device.tx_rate = self._metric_int(item.get('lastDataDownlinkRate'))
+                    device.rx_rate = self._metric_int(item.get('lastDataUplinkRate'))
+            except Exception as e:
+                self._client_wifi_rates_support = False
+                if self._logger:
+                    self._logger.debug('TplinkRouter - EX - DEV2_WIFI_APDEV_ASSOCDEV not available: %s', e)
+
+        # Wired clients. On some firmwares these counters are shared by a whole port.
+        if self._client_eth_stats_support:
+            try:
+                items = self._get_unfiltered_list('DEV2_WIFI_APDEV_ETHASSOCDEV')
+                if not items:
+                    self._client_eth_stats_support = False
+                for item in items:
+                    device = find(item)
+                    if device is None:
+                        continue
+                    device.down_speed = self._metric_int(item.get('downSpeed'))
+                    device.up_speed = self._metric_int(item.get('upSpeed'))
+                    device.packets_sent = self._metric_int(item.get('packetsSent'))
+                    device.packets_received = self._metric_int(item.get('packetReceived'))
+                    sent = self._metric_int(item.get('bytesSent'))
+                    received = self._metric_int(item.get('bytesReceived'))
+                    if sent is not None and received is not None:
+                        device.traffic_usage = sent + received
+                    device.online_time = self._seconds_since(item.get('associationTime'))
+            except Exception as e:
+                self._client_eth_stats_support = False
+                if self._logger:
+                    self._logger.debug('TplinkRouter - EX - DEV2_WIFI_APDEV_ETHASSOCDEV not available: %s', e)
 
     def get_ipv4_reservations(self) -> [IPv4Reservation]:
         acts = [
